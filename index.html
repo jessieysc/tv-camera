@@ -21,6 +21,14 @@ button:focus-visible,select:focus-visible{outline:3px solid #6cf}
 #bar{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));background:#000b}
 #bar select{max-width:210px}
 #grid,#overlay{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+video{touch-action:none}
+#level{position:fixed;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));display:flex;align-items:center;gap:10px;padding:8px 12px;background:#0009;border-radius:10px;pointer-events:none;font-size:15px;font-variant-numeric:tabular-nums}
+#dial{position:relative;width:64px;height:28px;overflow:hidden}
+#dial::before,#dial::after{content:"";position:absolute;top:13px;width:9px;height:2px;background:#fff9}
+#dial::before{left:0}#dial::after{right:0}
+#needle{position:absolute;left:12px;right:12px;top:12.5px;height:3px;border-radius:2px;background:#ffb020}
+#level.ok #needle{background:#3ddc68}
+#level.ok{color:#7df09a}
 #note{position:fixed;top:max(16px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;padding:10px 16px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
 #info{align-self:center;font-size:14px;font-variant-numeric:tabular-nums}
 #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:#111}
@@ -30,12 +38,14 @@ button:focus-visible,select:focus-visible{outline:3px solid #6cf}
 #error{color:#ffb4a8}
 #turn{position:fixed;top:max(16px,env(safe-area-inset-top));left:16px;right:16px;padding:12px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
 @media(orientation:landscape){#turn{display:none}}
+@media(orientation:portrait){#level{top:130px}}
 </style>
 </head>
 <body>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
 <canvas id="grid" hidden></canvas>
 <canvas id="overlay"></canvas>
+<div id="level" hidden><div id="dial"><div id="needle"></div></div><span id="levelText"></span></div>
 <div id="note" role="status" hidden></div>
 <div id="turn" hidden>把手機轉成橫向，並關閉控制中心的「直向鎖定」</div>
 <div id="bar" hidden>
@@ -47,7 +57,9 @@ button:focus-visible,select:focus-visible{outline:3px solid #6cf}
   </select>
   <button id="mirror" aria-pressed="false">鏡像</button>
   <button id="fit" aria-pressed="false">完整畫面</button>
-  <button id="gridBtn" aria-pressed="false">格線</button>
+  <button id="gridBtn" aria-pressed="false">輔助線</button>
+  <button id="resetLines" hidden>線條歸位</button>
+  <button id="levelBtn" aria-pressed="false">水平儀</button>
   <button id="track" aria-pressed="false">追蹤槓鈴</button>
   <select id="size" aria-label="追蹤目標大小">
     <option value="12">目標：小</option>
@@ -262,30 +274,113 @@ let stream = null, running = false, request = 0, hideTimer, lock = null;
 const saved = (() => { try { return JSON.parse(localStorage.getItem('tvcam')) || {}; } catch { return {}; } })();
 const save = () => { try { localStorage.setItem('tvcam', JSON.stringify(saved)); } catch {} };
 
-// 正方形格線，從畫面中心往外畫；中心十字線稍微明顯
+// ---- 輔助線：3 條垂直、2 條水平，位置以螢幕比例儲存 ----
+const HOME = { v: [0.3, 0.5, 0.7], h: [0.3, 0.7] };
+const okLines = (a, n) => Array.isArray(a) && a.length === n && a.every(x => x >= 0.02 && x <= 0.98);
+const lines = okLines(saved.lines?.v, 3) && okLines(saved.lines?.h, 2) ? saved.lines : structuredClone(HOME);
+let drag = null, dragged = false;
+
 function drawGrid() {
   const c = $('grid'), on = !!saved.grid;
-  c.hidden = !on;
+  c.hidden = $('resetLines').hidden = !on;
   $('gridBtn').setAttribute('aria-pressed', on);
   if (!on) return;
   const d = Math.min(3, devicePixelRatio || 1), W = innerWidth, H = innerHeight, g = c.getContext('2d');
-  c.width = Math.round(W * d); c.height = Math.round(H * d);
-  g.scale(d, d);
-  const cell = Math.min(W, H) / 8, n = Math.ceil(Math.max(W, H) / 2 / cell);
-  const pass = (pick, width, color) => {
-    g.beginPath();
-    for (let i = -n; i <= n; i++) if (pick(i)) {
-      const x = W / 2 + i * cell, y = H / 2 + i * cell;
-      g.moveTo(x, 0); g.lineTo(x, H); g.moveTo(0, y); g.lineTo(W, y);
-    }
-    g.lineWidth = width; g.strokeStyle = color; g.stroke();
+  const cw = Math.round(W * d), ch = Math.round(H * d);
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+  g.setTransform(d, 0, 0, d, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const line = (axis, i, color, dash) => {
+    const p = lines[axis][i] * (axis === 'v' ? W : H), held = drag?.axis === axis && drag.i === i;
+    const path = () => { g.beginPath(); if (axis === 'v') { g.moveTo(p, 0); g.lineTo(p, H); } else { g.moveTo(0, p); g.lineTo(W, p); } g.stroke(); };
+    g.setLineDash(dash || []);
+    g.lineWidth = held ? 4 : 2; g.strokeStyle = 'rgba(0,0,0,.12)'; path();
+    g.lineWidth = held ? 2.5 : 1; g.strokeStyle = held ? '#fff' : color; path();
   };
-  pass(() => true, 1.5, 'rgba(0,0,0,.1)'); // 淡襯底，亮背景也看得到
-  pass(i => i, 0.75, 'rgba(255,255,255,.35)');
-  pass(i => i === 0, 1, 'rgba(255,255,255,.55)');
+  line('h', 0, 'rgba(255,255,255,.5)');
+  line('h', 1, 'rgba(255,255,255,.5)');
+  line('v', 1, 'rgba(255,255,255,.55)', [9, 8]);
+  line('v', 0, 'rgba(255,59,48,.9)');
+  line('v', 2, 'rgba(255,59,48,.9)');
 }
+// 手指附近最近的一條線
+function nearLine(axis, pos, size) {
+  let best = -1, bd = 26;
+  lines[axis].forEach((f, i) => { const d = Math.abs(f * size - pos); if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+video.addEventListener('pointerdown', e => {
+  if (!e.isPrimary) return;
+  dragged = false; drag = null;
+  if (!saved.grid || armed) return;
+  const v = nearLine('v', e.clientX, innerWidth), h = nearLine('h', e.clientY, innerHeight);
+  if (v < 0 && h < 0) return;
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, v, h, axis: null, i: -1 };
+  try { video.setPointerCapture(e.pointerId); } catch {}
+});
+video.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (!drag.axis) {
+    if (Math.hypot(dx, dy) < 6) return;
+    // 左右滑移動垂直線，上下滑移動水平線
+    const axis = Math.abs(dx) > Math.abs(dy) ? 'v' : 'h';
+    if (drag[axis] < 0) { drag = null; return; }
+    drag.axis = axis; drag.i = drag[axis]; drag.from = lines[axis][drag.i]; dragged = true;
+  }
+  const move = drag.axis === 'v' ? dx / innerWidth : dy / innerHeight;
+  lines[drag.axis][drag.i] = Math.max(0.02, Math.min(0.98, drag.from + move));
+  drawGrid();
+});
+for (const type of ['pointerup', 'pointercancel']) video.addEventListener(type, e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const moved = drag.axis; drag = null;
+  if (moved) { saved.lines = lines; save(); drawGrid(); }
+});
 $('gridBtn').onclick = () => { saved.grid = !saved.grid; save(); drawGrid(); };
+$('resetLines').onclick = () => { Object.assign(lines, structuredClone(HOME)); saved.lines = lines; save(); drawGrid(); };
 addEventListener('resize', drawGrid);
+
+// ---- 水平儀：用重力方向計算，直放橫放都適用 ----
+let levelOn = false, grav = null, levelTimer;
+function flash(text) { note(text); setTimeout(() => { if ($('note').textContent === text) note(''); }, 4000); }
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x == null) return;
+  clearTimeout(levelTimer);
+  const k = grav ? 0.15 : 1;
+  grav = grav || { x: 0, y: 0, z: 0 };
+  for (const c of 'xyz') grav[c] += k * (a[c] - grav[c]);
+  const flat = Math.hypot(grav.x, grav.y);
+  $('level').hidden = false;
+  if (flat < 4) { $('level').classList.remove('ok'); $('levelText').textContent = '請把手機立起來'; return; }
+  const deg = Math.atan2(grav.x, -grav.y) * 180 / Math.PI;
+  const roll = deg - 90 * Math.round(deg / 90), pitch = Math.abs(Math.atan2(grav.z, flat) * 180 / Math.PI);
+  $('needle').style.transform = `rotate(${-roll}deg)`;
+  $('level').classList.toggle('ok', Math.abs(roll) <= 1);
+  $('levelText').textContent = `左右 ${Math.abs(roll).toFixed(1)}°　前後 ${pitch.toFixed(1)}°`;
+}
+function stopLevel() {
+  levelOn = false; grav = null; clearTimeout(levelTimer);
+  removeEventListener('devicemotion', onMotion);
+  $('level').hidden = true; $('levelBtn').setAttribute('aria-pressed', false);
+}
+async function startLevel() {
+  const M = window.DeviceMotionEvent;
+  try {
+    if (!M) throw 0;
+    // iOS 必須在點按時要求權限
+    if (M.requestPermission && await M.requestPermission() !== 'granted') throw 1;
+  } catch (e) { saved.level = false; save(); stopLevel(); flash(e === 0 ? '這台裝置沒有傾斜感應器' : '沒有取得動作感應權限，水平儀無法使用'); return; }
+  levelOn = true; $('levelBtn').setAttribute('aria-pressed', true);
+  addEventListener('devicemotion', onMotion);
+  clearTimeout(levelTimer);
+  levelTimer = setTimeout(() => { saved.level = false; save(); stopLevel(); flash('收不到傾斜資料，水平儀無法使用'); }, 3000);
+}
+$('levelBtn').onclick = () => {
+  saved.level = !levelOn; save();
+  if (levelOn) stopLevel(); else startLevel();
+};
 function applyView() {
   video.classList.toggle('mirror', !!saved.mirror);
   video.classList.toggle('fit', !!saved.fit);
@@ -367,7 +462,7 @@ function draw() {
   ink.lineJoin = ink.lineCap = 'round';
   if (origin) {
     const [x] = toScreen(origin);
-    ink.setLineDash([8, 8]); ink.lineWidth = 2; ink.strokeStyle = '#fffb';
+    ink.setLineDash([8, 8]); ink.lineWidth = 2; ink.strokeStyle = '#ffe60080';
     ink.beginPath(); ink.moveTo(x, 0); ink.lineTo(x, innerHeight); ink.stroke(); ink.setLineDash([]);
   }
   ink.beginPath();
@@ -451,11 +546,11 @@ async function openCamera() {
     $('error').textContent = message(e);
   }
 }
-$('go').onclick = openCamera;
+$('go').onclick = () => { if (saved.level && !levelOn) startLevel(); openCamera(); };
 $('lens').onchange = e => { saved.lens = e.target.value; save(); openCamera(); };
 $('mode').onchange = e => { saved.mode = e.target.value; save(); openCamera(); };
 for (const k of ['mirror', 'fit']) $(k).onclick = () => { saved[k] = !saved[k]; save(); applyView(); draw(); };
-video.onclick = e => { if (armed || tracker?.misses >= 15) pick(e); else if ($('bar').hidden) showBar(); else $('bar').hidden = true; };
+video.onclick = e => { if (dragged) dragged = false; else if (armed || tracker?.misses >= 15) pick(e); else if ($('bar').hidden) showBar(); else $('bar').hidden = true; };
 $('bar').addEventListener('pointerdown', showBar);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !running) return;
