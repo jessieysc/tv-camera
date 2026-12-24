@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>橫向投影相機</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="投影相機">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#000;color:#fff;font:17px/1.5 -apple-system,"PingFang TC",sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+[hidden]{display:none!important}
+video{position:fixed;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
+video.fit{object-fit:contain}
+video.mirror{transform:scaleX(-1)}
+button,select{font:inherit;font-size:16px;color:#fff;background:#262626;border:1px solid #666;border-radius:10px;min-height:44px;padding:8px 14px}
+button[aria-pressed=true]{background:#fff;color:#000}
+button:focus-visible,select:focus-visible{outline:3px solid #6cf}
+#bar{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:8px;justify-content:center;padding:12px max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));background:#000b}
+#bar select{max-width:210px}
+#overlay{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#note{position:fixed;top:max(16px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;padding:10px 16px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
+#info{align-self:center;font-size:14px;font-variant-numeric:tabular-nums}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:#111}
+#start h1{font-size:28px;line-height:1.2;margin:0}
+#start p{margin:0;max-width:34em}
+#go{background:#fff;color:#000;font-weight:600;font-size:19px;padding:12px 32px}
+#error{color:#ffb4a8}
+#turn{position:fixed;top:max(16px,env(safe-area-inset-top));left:16px;right:16px;padding:12px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
+@media(orientation:landscape){#turn{display:none}}
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline disablepictureinpicture></video>
+<canvas id="overlay"></canvas>
+<div id="note" role="status" hidden></div>
+<div id="turn" hidden>把手機轉成橫向，並關閉控制中心的「直向鎖定」</div>
+<div id="bar" hidden>
+  <select id="lens" aria-label="鏡頭"></select>
+  <select id="mode" aria-label="畫質">
+    <option value="720x60">流暢 720p 60 格</option>
+    <option value="1080x60">清晰 1080p 60 格</option>
+    <option value="720x30">穩定 720p 30 格</option>
+  </select>
+  <button id="mirror" aria-pressed="false">鏡像</button>
+  <button id="fit" aria-pressed="false">完整畫面</button>
+  <button id="track" aria-pressed="false">追蹤槓鈴</button>
+  <select id="size" aria-label="追蹤目標大小">
+    <option value="12">目標：小</option>
+    <option value="18" selected>目標：中</option>
+    <option value="28">目標：大</option>
+  </select>
+  <button id="clear" hidden>清除軌跡</button>
+  <span id="info"></span>
+</div>
+<div id="start">
+  <h1>橫向投影相機</h1>
+  <p>關閉直向鎖定，開始「螢幕鏡像輸出」，再把手機橫放。</p>
+  <button id="go">開啟相機</button>
+  <p id="error" role="alert"></p>
+</div>
+<script>
+// 鮮豔的貼紙用顏色追蹤；其他目標用影像樣本比對（加權 ZNCC，含動態模糊樣本）。
+class Tracker {
+  constructor(px, w, h, x, y, r = 18) {
+    this.w = w; this.h = h; this.r = r;
+    this.vx = this.vy = 0; this.misses = 0; this.weak = 0; this.usable = true;
+    if (this.initColor(px, x, y)) { this.mode = 'color'; return; }
+    this.mode = 'image';
+    this.x = Math.max(r + 1, Math.min(w - r - 2, Math.round(x)));
+    this.y = Math.max(r + 1, Math.min(h - r - 2, Math.round(y)));
+    const pts = [], q = Math.max(2, Math.round(r / 6));
+    for (let dy = -r; dy <= r; dy += q) for (let dx = -r; dx <= r; dx += q) {
+      const d = dx * dx + dy * dy;
+      if (d <= r * r) pts.push([dx, dy, Math.exp(-d / (0.55 * r * r))]);
+    }
+    const sum = pts.reduce((a, p) => a + p[2] * 3, 0);
+    this.off = Int32Array.from(pts, p => (p[1] * w + p[0]) * 4);
+    this.wt = Float32Array.from(pts, p => p[2] / sum);
+    px = this.smooth(px, this.x, this.y, r + 14);
+    // 槓鈴主要上下移動，預先做出不同程度的垂直模糊樣本
+    this.bank = [0, 6, 12, 20].map(len => this.sample(px, this.x, this.y, len));
+    this.recent = this.bank[0].v.slice();
+    this.usable = this.bank[0].sd > 7;
+  }
+
+  // ---- 顏色追蹤 ----
+  vivid(px, i) {
+    const a = px[i], b = px[i + 1], c = px[i + 2], hi = Math.max(a, b, c);
+    return hi > 60 ? (hi - Math.min(a, b, c)) / hi : 0;
+  }
+  initColor(px, x, y) {
+    const { w, h } = this; x = Math.round(x); y = Math.round(y);
+    let best = 0, bx = 0, by = 0; // 容許手指點歪一點
+    for (let dy = -14; dy <= 14; dy++) for (let dx = -14; dx <= 14; dx++) {
+      const u = x + dx, v = y + dy;
+      if (u < 1 || v < 1 || u >= w - 1 || v >= h - 1 || dx * dx + dy * dy > 196) continue;
+      let s = 0;
+      for (const o of [0, -1, 1, -w, w]) s += this.vivid(px, (v * w + u + o) * 4) / 5;
+      s -= Math.hypot(dx, dy) * 0.004;
+      if (s > best) { best = s; bx = u; by = v; }
+    }
+    if (best < 0.55) return false;
+    let R = 0, G = 0, B = 0;
+    for (const o of [0, -1, 1, -w, w]) { const i = (by * w + bx + o) * 4; R += px[i]; G += px[i + 1]; B += px[i + 2]; }
+    const t = R + G + B; this.cr = R / t; this.cg = G / t;
+    // 相連的同色區域必須是小而完整的一塊
+    const seen = new Set([by * w + bx]), stack = [by * w + bx]; let sx = 0, sy = 0;
+    while (stack.length) {
+      const p = stack.pop(), u = p % w, v = (p - u) / w; sx += u; sy += v;
+      if (seen.size > 1500) return false;
+      for (const [n, ok] of [[p - 1, u > 0], [p + 1, u < w - 1], [p - w, v > 0], [p + w, v < h - 1]])
+        if (ok && !seen.has(n) && this.like(px, n * 4) > 0.3) { seen.add(n); stack.push(n); }
+    }
+    const area = seen.size, cx = sx / area, cy = sy / area;
+    if (area < 12) return false;
+    // 附近還有很多同色區域時，顏色不可靠
+    let near = 0;
+    for (let v = Math.max(0, by - 90); v < Math.min(h, by + 90); v++) for (let u = Math.max(0, bx - 90); u < Math.min(w, bx + 90); u++)
+      if (this.like(px, (v * w + u) * 4) > 0.3) near++;
+    if (near > area * 2) return false;
+    this.area = area; this.br = Math.max(4, Math.sqrt(area / Math.PI)); this.x = cx; this.y = cy;
+    return true;
+  }
+  like(px, i) {
+    const a = px[i], b = px[i + 1], c = px[i + 2], t = a + b + c;
+    if (t < 70 || Math.max(a, b, c) - Math.min(a, b, c) < 28) return 0;
+    const d = Math.hypot(a / t - this.cr, b / t - this.cg);
+    return d < 0.12 ? 1 - d / 0.12 : 0;
+  }
+  updateColor(px) {
+    const { w, h, br } = this, n = this.misses;
+    const cx = this.x + this.vx * Math.min(n + 1, 4), cy = this.y + this.vy * Math.min(n + 1, 4);
+    const rad = n > 20 ? 1e4 : 60 + n * 15 + br;
+    const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(w - 1, Math.ceil(cx + rad));
+    const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(h - 1, Math.ceil(cy + rad));
+    if (x1 <= x0 || y1 <= y0) return this.miss();
+    // 先分格找出同色最密集的地方，再求重心
+    const cell = Math.max(4, Math.round(br)), cols = Math.floor((x1 - x0) / cell) + 1, rows = Math.floor((y1 - y0) / cell) + 1;
+    const grid = new Float32Array(cols * rows), st = rad > 200 ? 2 : 1;
+    for (let y = y0; y <= y1; y += st) for (let x = x0; x <= x1; x += st) {
+      const s = this.like(px, (y * w + x) * 4);
+      if (s) grid[Math.floor((y - y0) / cell) * cols + Math.floor((x - x0) / cell)] += s * st * st;
+    }
+    let best = 0, bx = 0, by = 0;
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+      let s = 0;
+      for (let v = Math.max(0, j - 1); v <= Math.min(rows - 1, j + 1); v++) for (let u = Math.max(0, i - 1); u <= Math.min(cols - 1, i + 1); u++) s += grid[v * cols + u];
+      const X = x0 + (i + 0.5) * cell, Y = y0 + (j + 0.5) * cell;
+      s = Math.min(s, this.area) * (1 - 0.4 * Math.min(1, Math.hypot(X - cx, Y - cy) / Math.min(rad, 300)));
+      if (s > best) { best = s; bx = X; by = Y; }
+    }
+    if (!best) return this.miss();
+    const rx = br * 1.6 + 3 + Math.abs(this.vx) * 0.5, ry = br * 1.6 + 3 + Math.abs(this.vy) * 0.5;
+    let mass = 0;
+    for (let k = 0; k < 5; k++) {
+      let sx = 0, sy = 0; mass = 0;
+      for (let y = Math.max(0, Math.round(by - ry)); y <= Math.min(h - 1, by + ry); y++) for (let x = Math.max(0, Math.round(bx - rx)); x <= Math.min(w - 1, bx + rx); x++) {
+        const s = this.like(px, (y * w + x) * 4);
+        mass += s; sx += s * x; sy += s * y;
+      }
+      if (!mass) return this.miss();
+      const X = sx / mass, Y = sy / mass, d = Math.hypot(X - bx, Y - by);
+      bx = X; by = Y;
+      if (d < 0.1) break;
+    }
+    if (mass < Math.max(5, this.area * (n > 20 ? 0.3 : 0.15))) return this.miss();
+    return this.hit(bx, by);
+  }
+
+  // ---- 影像比對 ----
+  // 3×3 平均降噪，只處理會用到的區域
+  smooth(px, cx, cy, rad) {
+    const { w, h } = this, o = this.buf || (this.buf = new Uint8ClampedArray(px.length)), W = w * 4;
+    const x0 = Math.max(1, cx - rad), x1 = Math.min(w - 2, cx + rad), y0 = Math.max(1, cy - rad), y1 = Math.min(h - 2, cy + rad);
+    for (let y = y0; y <= y1; y++) for (let i = (y * w + x0) * 4, e = (y * w + x1) * 4; i <= e; i += 4) for (let c = i; c < i + 3; c++)
+      o[c] = (px[c - W - 4] + px[c - W] + px[c - W + 4] + px[c - 4] + px[c] + px[c + 4] + px[c + W - 4] + px[c + W] + px[c + W + 4]) / 9;
+    return o;
+  }
+  sample(px, x, y, blur = 0) {
+    const { off, wt, w, h, r } = this, n = off.length, v = new Float32Array(n * 3);
+    let cnt = 0;
+    for (let k = -blur / 2; k <= blur / 2; k += 2) {
+      const Y = Math.round(y + k);
+      if (Y < r || Y > h - r - 1) continue;
+      cnt++;
+      const b = (Y * w + x) * 4;
+      for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) v[i * 3 + c] += px[b + off[i] + c];
+    }
+    let m = 0, q = 0;
+    for (let i = 0; i < v.length; i++) { v[i] /= cnt; const g = wt[(i / 3) | 0]; m += g * v[i]; q += g * v[i] * v[i]; }
+    const sd = Math.sqrt(Math.max(0, q - m * m));
+    for (let i = 0; i < v.length; i++) v[i] = (v[i] - m) / (sd || 1);
+    return { v, sd };
+  }
+  // 回傳 [綜合分數, 與最初樣本的相似度]
+  score(px, x, y, f) {
+    const { off, wt, recent } = this, n = off.length, b = (y * this.w + x) * 4;
+    let m = 0, q = 0, s0 = 0, s1 = 0;
+    for (let i = 0, j = 0; i < n; i++) {
+      const k = b + off[i], g = wt[i];
+      for (let c = 0; c < 3; c++, j++) { const a = px[k + c], ga = g * a; m += ga; q += ga * a; s0 += ga * f[j]; s1 += ga * recent[j]; }
+    }
+    const sd = Math.sqrt(Math.max(0, q - m * m));
+    if (sd < 3) return [-1, -1];
+    return [(0.6 * s0 + 0.4 * s1) / sd, s0 / sd];
+  }
+  search(px, cx, cy, rad, step, f, pull = 0.08) {
+    const { r, w, h } = this; let best = { s: -2, x: Math.max(r, Math.min(w - r - 1, cx)), y: Math.max(r, Math.min(h - r - 1, cy)) };
+    for (let y = Math.max(r, cy - rad); y <= Math.min(h - r - 1, cy + rad); y += step)
+      for (let x = Math.max(r, cx - rad); x <= Math.min(w - r - 1, cx + rad); x += step) {
+        const p = this.score(px, x, y, f)[0] - pull * Math.hypot(x - cx, y - cy) / rad;
+        if (p > best.s) best = { s: p, x, y };
+      }
+    return best;
+  }
+  updateImage(px) {
+    const n = this.misses, { r, w, h } = this, k = Math.min(n + 1, 4);
+    const cx = Math.round(this.x + this.vx * k), cy = Math.round(this.y + this.vy * k);
+    const rad = Math.min(120, 36 + n * 10), step = rad > 60 ? 4 : 3;
+    px = this.smooth(px, cx, cy, rad + r + 8);
+    const guess = Math.hypot(this.vx, this.vy) * 0.6, lens = [0, 6, 12, 20];
+    const near = lens.reduce((a, l, i) => Math.abs(l - guess) < Math.abs(lens[a] - guess) ? i : a, 0);
+    let b = this.search(px, cx, cy, rad, step, this.bank[near].v);
+    let f = this.bank[near].v, top = -2;
+    for (const t of this.bank) { const s = this.score(px, b.x, b.y, t.v)[0]; if (s > top) { top = s; f = t.v; } }
+    b = this.search(px, b.x, b.y, step + 1, 1, f, 0);
+    const [s, s0] = this.score(px, b.x, b.y, f);
+    // 追丟後要很像才接回，避免把手或背景誤認成槓鈴
+    const need = n ? 0.74 : 0.6;
+    if (s < need || s0 < need - 0.05) { this.weak = 0; return this.miss(); }
+    // 連續幾格都沒把握時，退回最後一個可靠位置重新尋找
+    if (s0 > 0.72) { this.weak = 0; this.sure = [b.x, b.y]; }
+    else if (++this.weak > 4) { this.weak = 0; if (this.sure) [this.x, this.y] = this.sure; this.vx = this.vy = 0; return this.miss(); }
+    const sub = (a, c) => { const d = a - 2 * s + c; return d < 0 ? Math.max(-0.5, Math.min(0.5, (a - c) / (2 * d))) : 0; };
+    let fx = b.x, fy = b.y;
+    if (b.x > r && b.x < w - r - 1) fx += sub(this.score(px, b.x - 1, b.y, f)[0], this.score(px, b.x + 1, b.y, f)[0]);
+    if (b.y > r && b.y < h - r - 1) fy += sub(this.score(px, b.x, b.y - 1, f)[0], this.score(px, b.x, b.y + 1, f)[0]);
+    if (s > 0.75 && s0 > 0.65) { const { v } = this.sample(px, b.x, b.y); for (let i = 0; i < v.length; i++) this.recent[i] += 0.15 * (v[i] - this.recent[i]); }
+    return this.hit(fx, fy);
+  }
+
+  miss() { this.misses++; if (this.misses > 6) this.vx = this.vy = 0; return false; }
+  hit(x, y) {
+    const k = this.misses + 1;
+    this.vx = k > 6 ? 0 : (x - this.x) / k; this.vy = k > 6 ? 0 : (y - this.y) / k;
+    this.x = x; this.y = y; this.misses = 0;
+    return true;
+  }
+  update(px) { return this.mode === 'color' ? this.updateColor(px) : this.updateImage(px); }
+}
+</script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const video = $('video');
+let stream = null, running = false, request = 0, hideTimer, lock = null;
+const saved = (() => { try { return JSON.parse(localStorage.getItem('tvcam')) || {}; } catch { return {}; } })();
+const save = () => { try { localStorage.setItem('tvcam', JSON.stringify(saved)); } catch {} };
+
+function applyView() {
+  video.classList.toggle('mirror', !!saved.mirror);
+  video.classList.toggle('fit', !!saved.fit);
+  $('mirror').setAttribute('aria-pressed', !!saved.mirror);
+  $('fit').setAttribute('aria-pressed', !!saved.fit);
+}
+// ---- 槓鈴追蹤 ----
+const overlay = $('overlay'), ink = overlay.getContext('2d');
+const work = document.createElement('canvas'), wctx = work.getContext('2d', { willReadFrequently: true });
+let frames = 0, rate = 0, rateAt = 0;
+let tracker = null, armed = false, path = [], origin = null, loopId = 0;
+
+function note(text) { $('note').textContent = text; $('note').hidden = !text; }
+function trackButtons() {
+  $('track').setAttribute('aria-pressed', !!(tracker || armed));
+  $('track').textContent = tracker || armed ? '停止追蹤' : '追蹤槓鈴';
+  $('clear').hidden = !tracker;
+}
+function stopTracking() {
+  tracker = null; armed = false; path = []; origin = null; loopId++;
+  note(''); trackButtons(); draw();
+}
+// 影像在螢幕上的實際位置，會隨填滿／完整畫面改變
+function layout() {
+  const W = innerWidth, H = innerHeight, vw = video.videoWidth, vh = video.videoHeight;
+  const k = saved.fit ? Math.min(W / vw, H / vh) : Math.max(W / vw, H / vh);
+  return { W, w: vw * k, h: vh * k, l: (W - vw * k) / 2, t: (H - vh * k) / 2 };
+}
+function toScreen(p) {
+  const a = layout(), x = a.l + p.x / work.width * a.w;
+  return [saved.mirror ? a.W - x : x, a.t + p.y / work.height * a.h];
+}
+function grab() {
+  const k = 640 / Math.max(video.videoWidth, video.videoHeight);
+  const w = Math.round(video.videoWidth * k), h = Math.round(video.videoHeight * k);
+  if (work.width !== w || work.height !== h) { work.width = w; work.height = h; }
+  wctx.drawImage(video, 0, 0, w, h);
+  return wctx.getImageData(0, 0, w, h).data;
+}
+function pick(e) {
+  if (!video.videoWidth) return;
+  const a = layout(), sx = saved.mirror ? a.W - e.clientX : e.clientX;
+  const u = (sx - a.l) / a.w, v = (e.clientY - a.t) / a.h;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return;
+  const px = grab(), t = new Tracker(px, work.width, work.height, u * work.width, v * work.height, +$('size').value);
+  if (!t.usable) { note('這裡太單調，難以追蹤。請點槓鈴末端或貼紙'); return; }
+  const fresh = !tracker;
+  tracker = t; armed = false;
+  if (fresh) { path = []; origin = { x: t.x, y: t.y }; }
+  path.push({ x: t.x, y: t.y, gap: true });
+  note(''); trackButtons(); draw(); showBar();
+  nextFrame(++loopId);
+}
+function nextFrame(id) {
+  const run = () => { if (id === loopId && tracker) { step(); nextFrame(id); } };
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(run); else requestAnimationFrame(run);
+}
+function step() {
+  const now = performance.now();
+  frames++;
+  if (now - rateAt > 1000) { rate = Math.round(frames * 1000 / (now - rateAt)); frames = 0; rateAt = now; }
+  const px = grab();
+  if (work.width !== tracker.w || work.height !== tracker.h) { stopTracking(); note('畫面方向已改變，請重新按「追蹤槓鈴」'); setTimeout(() => { if (!armed && !tracker) note(''); }, 4000); return; }
+  const wasLost = tracker.misses > 0;
+  if (tracker.update(px)) {
+    if (wasLost) note('');
+    const last = path[path.length - 1];
+    if (!last || wasLost || Math.hypot(tracker.x - last.x, tracker.y - last.y) > 0.8) path.push({ x: tracker.x, y: tracker.y, gap: wasLost || !last });
+    if (path.length > 3000) path.splice(0, 500);
+  } else if (tracker.misses === 15) note('追丟了，請再點一次槓鈴末端');
+  draw();
+}
+function draw() {
+  const d = Math.min(2, devicePixelRatio || 1), W = Math.round(innerWidth * d), H = Math.round(innerHeight * d);
+  if (overlay.width !== W || overlay.height !== H) { overlay.width = W; overlay.height = H; }
+  ink.setTransform(d, 0, 0, d, 0, 0);
+  ink.clearRect(0, 0, innerWidth, innerHeight);
+  if (!tracker || !video.videoWidth) return;
+  ink.lineJoin = ink.lineCap = 'round';
+  if (origin) {
+    const [x] = toScreen(origin);
+    ink.setLineDash([8, 8]); ink.lineWidth = 2; ink.strokeStyle = '#fffb';
+    ink.beginPath(); ink.moveTo(x, 0); ink.lineTo(x, innerHeight); ink.stroke(); ink.setLineDash([]);
+  }
+  ink.beginPath();
+  path.forEach((p, i) => { const [x, y] = toScreen(p); if (!i || p.gap) ink.moveTo(x, y); else ink.lineTo(x, y); });
+  ink.lineWidth = 7; ink.strokeStyle = '#000a'; ink.stroke();
+  ink.lineWidth = 4; ink.strokeStyle = '#ffe600'; ink.stroke();
+  const [x, y] = toScreen(tracker);
+  ink.beginPath(); ink.arc(x, y, 12, 0, 7);
+  ink.lineWidth = 3; ink.strokeStyle = tracker.misses ? '#ff5a4a' : '#fff'; ink.stroke();
+}
+$('track').onclick = () => {
+  if (tracker || armed) { stopTracking(); return; }
+  armed = true; trackButtons(); note('槓鈴靜止時，點一下末端的貼紙或槓片中心'); $('bar').hidden = true;
+};
+$('clear').onclick = () => { path = []; origin = tracker && { x: tracker.x, y: tracker.y }; draw(); };
+addEventListener('resize', () => draw());
+
+function showBar() {
+  if (!running) return;
+  $('bar').hidden = false;
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => { $('bar').hidden = true; }, 5000);
+}
+async function keepAwake() {
+  try { lock = await navigator.wakeLock?.request('screen'); } catch {}
+}
+function stopStream() {
+  stream?.getTracks().forEach(t => { t.onended = null; t.stop(); });
+  stream = null;
+}
+function message(e) {
+  if (e.name === 'NotAllowedError') return '相機權限被拒絕。請在 Safari 的網站設定允許相機，再按一次。';
+  if (e.name === 'NotFoundError') return '找不到相機。';
+  if (e.name === 'NotReadableError') return '相機正被其他 App 使用。請關閉該 App，再按一次。';
+  return '無法開啟相機：' + (e.message || e.name);
+}
+async function listLenses() {
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  const current = stream?.getVideoTracks()[0]?.getSettings().deviceId;
+  $('lens').replaceChildren(...cams.map((d, i) => new Option(d.label || '鏡頭 ' + (i + 1), d.deviceId, false, d.deviceId === current)));
+}
+async function openCamera() {
+  const mine = ++request;
+  $('error').textContent = '';
+  stopTracking();
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('請用 Safari 開啟 https 開頭的網址');
+    stopStream(); // iOS 一次只能開一個鏡頭
+    const [h, fps] = (saved.mode || '720x60').split('x').map(Number);
+    const base = { width: { ideal: h * 16 / 9 }, height: { ideal: h }, frameRate: { ideal: fps } };
+    const get = v => navigator.mediaDevices.getUserMedia({ audio: false, video: v });
+    let next;
+    try {
+      next = await get({ ...base, ...(saved.lens ? { deviceId: { exact: saved.lens } } : { facingMode: { ideal: 'environment' } }) });
+    } catch (e) {
+      if (!saved.lens || e.name === 'NotAllowedError') throw e;
+      delete saved.lens; save();
+      next = await get({ ...base, facingMode: { ideal: 'environment' } });
+    }
+    if (mine !== request) { next.getTracks().forEach(t => t.stop()); return; }
+    stream = next;
+    const track = stream.getVideoTracks()[0];
+    if ('contentHint' in track) track.contentHint = 'motion';
+    track.onended = () => { if (!document.hidden) openCamera(); };
+    video.srcObject = stream;
+    await video.play();
+    if (mine !== request) return;
+    running = true;
+    $('start').hidden = true;
+    $('turn').hidden = false;
+    await listLenses();
+    keepAwake();
+    showBar();
+  } catch (e) {
+    if (mine !== request) return;
+    stopStream();
+    running = false;
+    $('bar').hidden = true;
+    $('turn').hidden = true;
+    $('start').hidden = false;
+    $('error').textContent = message(e);
+  }
+}
+$('go').onclick = openCamera;
+$('lens').onchange = e => { saved.lens = e.target.value; save(); openCamera(); };
+$('mode').onchange = e => { saved.mode = e.target.value; save(); openCamera(); };
+for (const k of ['mirror', 'fit']) $(k).onclick = () => { saved[k] = !saved[k]; save(); applyView(); draw(); };
+video.onclick = e => { if (armed || tracker?.misses >= 15) pick(e); else if ($('bar').hidden) showBar(); else $('bar').hidden = true; };
+$('bar').addEventListener('pointerdown', showBar);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !running) return;
+  const t = stream?.getVideoTracks()[0];
+  if (!t || t.readyState === 'ended') openCamera();
+  else { video.play().catch(() => {}); keepAwake(); }
+});
+setInterval(() => {
+  if (!running || $('bar').hidden) return;
+  const s = stream?.getVideoTracks()[0]?.getSettings() || {};
+  $('info').textContent = `${video.videoWidth}×${video.videoHeight}` + (s.frameRate ? ` ${Math.round(s.frameRate)} 格/秒` : '')
+    + (tracker ? ` · ${tracker.mode === 'color' ? '顏色' : '影像'}追蹤 ${rate} 次/秒` : '');
+}, 500);
+if ([...$('mode').options].some(o => o.value === saved.mode)) $('mode').value = saved.mode; else delete saved.mode;
+if ([...$('size').options].some(o => o.value === saved.size)) $('size').value = saved.size;
+$('size').onchange = e => { saved.size = e.target.value; save(); if (tracker) { stopTracking(); $('track').click(); } };
+applyView();
+}
+</script>
+</body>
+</html>
