@@ -32,6 +32,7 @@ video{touch-action:none}
 #hand{position:fixed;left:-22px;top:-22px;width:44px;height:44px;border-radius:50%;pointer-events:none;background:conic-gradient(#4cc9ff calc(var(--p,1)*360deg),#fff5 0);-webkit-mask:radial-gradient(circle,#000 5px,#0000 6px 16px,#000 17px);mask:radial-gradient(circle,#000 5px,#0000 6px 16px,#000 17px)}
 #hand.held{background:#3ddc68;-webkit-mask:none;mask:none;opacity:.75;scale:.6}
 #hand.miss{background:#ffb020}
+#hand.closing{background:conic-gradient(#ff4b3e calc(var(--p,1)*360deg),#fff5 0)}
 #note{position:fixed;top:max(16px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;padding:10px 16px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
 #info{align-self:center;font-size:14px;font-variant-numeric:tabular-nums}
 #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:#111}
@@ -274,16 +275,18 @@ class Tracker {
 // 狀態：idle（待命）→ arming（張開手掌計時）→ active（可捏住移動）
 class HandGesture {
   constructor() { this.reset(); }
-  reset() { this.state = 'idle'; this.since = 0; this.seen = 0; this.pinched = false; this.count = 0; this.p = null; this.progress = 0; }
+  reset() { this.state = 'idle'; this.since = 0; this.seen = 0; this.pinched = false; this.count = 0; this.p = null; this.progress = 0; this.fistAt = 0; this.fistSeen = 0; }
   static read(k) {
     const d = (a, b) => Math.hypot(k[a].x - k[b].x, k[a].y - k[b].y);
     const size = Math.max(d(0, 9), d(5, 17) * 1.2) || 1, gap = d(4, 8) / size;
     const open = [[8, 6], [12, 10], [16, 14], [20, 18]].every(([tip, pip]) => d(tip, 0) > d(pip, 0) * 1.15) && gap > 0.34;
     // 握拳時食指會收進掌心，不算捏住
     const reach = d(8, 0) > d(5, 0) * 1.08;
-    return { size, gap, open, reach, x: (k[4].x + k[8].x) / 2, y: (k[4].y + k[8].y) / 2 };
+    // 四指都收進掌心才算握拳
+    const fist = !reach && [[8, 6], [12, 10], [16, 14], [20, 18]].every(([tip, pip]) => d(tip, 0) < d(pip, 0));
+    return { size, gap, open, reach, fist, x: (k[4].x + k[8].x) / 2, y: (k[4].y + k[8].y) / 2 };
   }
-  // 回傳 null、'start'、'grab'、'move'、'drop' 或 'end'
+  // 回傳 null、'start'、'grab'、'move'、'drop'、'end' 或 'off'（握拳關閉）
   update(k, t) {
     const h = k && HandGesture.read(k);
     if (this.state !== 'active') {
@@ -300,15 +303,22 @@ class HandGesture {
       return 'start';
     }
     if (!h) {
+      if (this.fistAt && t - this.fistSeen > 250) this.fistAt = 0;
       if (this.pinched && t - this.seen > 500) { this.pinched = false; this.useful = t; return 'drop'; }
       if (t - this.useful > 5000) { this.reset(); return 'end'; }
       return null;
     }
     this.seen = t; this.size = h.size;
+    // 握拳停 1.5 秒：關閉整個手勢功能
+    if (h.fist && !this.pinched) {
+      if (!this.fistAt) this.fistAt = t;
+      this.fistSeen = this.useful = t;
+      if (t - this.fistAt >= 1500) { this.reset(); return 'off'; }
+    } else if (this.fistAt && t - this.fistSeen > 250) this.fistAt = 0;
     const want = this.pinched ? h.gap < 0.4 && h.reach : h.gap < 0.24 && h.reach;
     if (want || h.open) this.useful = t;
     // 移動時跟得快，靜止時濾掉抖動；手指正在張開時不移動，避免放開時線跑掉
-    if (!this.pinched || h.gap < 0.3) {
+    if (!this.pinched || (h.gap < 0.3 && h.reach)) {
       const dist = Math.hypot(h.x - this.p.x, h.y - this.p.y), a = Math.min(0.85, 0.25 + dist / (h.size * 0.8));
       this.p = { x: this.p.x + a * (h.x - this.p.x), y: this.p.y + a * (h.y - this.p.y) };
     }
@@ -466,7 +476,8 @@ function detectHand() {
 }
 function applyGesture(what) {
   const p = gesture.p;
-  if (what === 'start') flash('手勢已啟動：靠近線，捏住拇指和食指移動');
+  if (what === 'off') { saved.hand = false; save(); stopHands(); flash('手勢已關閉，線已固定。要再用請按「手勢」'); return; }
+  if (what === 'start') flash('手勢已啟動：捏住線移動，調好後握拳關閉');
   if (what === 'grab' && !drag) {
     const reach = Math.max(44, Math.min(90, gesture.size));
     const v = nearLine('v', p.x, innerWidth, reach), h = nearLine('h', p.y, innerHeight, reach);
@@ -491,8 +502,8 @@ function showHand() {
   el.hidden = !on;
   if (!on) return;
   el.style.translate = `${gesture.p.x}px ${gesture.p.y}px`;
-  el.className = gesture.state === 'active' ? (gesture.pinched ? (drag?.id === 'hand' ? 'held' : 'miss') : 'ready') : '';
-  el.style.setProperty('--p', gesture.state === 'arming' ? gesture.progress : 1);
+  el.className = gesture.fistAt ? 'closing' : gesture.state === 'active' ? (gesture.pinched ? (drag?.id === 'hand' ? 'held' : 'miss') : 'ready') : '';
+  el.style.setProperty('--p', gesture.fistAt ? Math.min(1, (performance.now() - gesture.fistAt) / 1500) : gesture.state === 'arming' ? gesture.progress : 1);
 }
 function handLoop() {
   if (!handOn || !handModel) return;
