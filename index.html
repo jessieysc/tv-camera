@@ -262,7 +262,7 @@ let stream = null, running = false, request = 0, hideTimer, lock = null;
 const saved = (() => { try { return JSON.parse(localStorage.getItem('tvcam')) || {}; } catch { return {}; } })();
 const save = () => { try { localStorage.setItem('tvcam', JSON.stringify(saved)); } catch {} };
 
-// 正方形格線，從畫面中心往外畫；每 4 格一條較亮的線，中心線最粗
+// 正方形格線，從畫面中心往外畫；中心十字線稍微明顯
 function drawGrid() {
   const c = $('grid'), on = !!saved.grid;
   c.hidden = !on;
@@ -271,7 +271,7 @@ function drawGrid() {
   const d = Math.min(3, devicePixelRatio || 1), W = innerWidth, H = innerHeight, g = c.getContext('2d');
   c.width = Math.round(W * d); c.height = Math.round(H * d);
   g.scale(d, d);
-  const cell = Math.min(W, H) / 16, n = Math.ceil(Math.max(W, H) / 2 / cell);
+  const cell = Math.min(W, H) / 8, n = Math.ceil(Math.max(W, H) / 2 / cell);
   const pass = (pick, width, color) => {
     g.beginPath();
     for (let i = -n; i <= n; i++) if (pick(i)) {
@@ -280,10 +280,9 @@ function drawGrid() {
     }
     g.lineWidth = width; g.strokeStyle = color; g.stroke();
   };
-  pass(() => true, 2, 'rgba(0,0,0,.22)'); // 深色襯底，亮背景也看得到
-  pass(i => i % 4, 0.75, 'rgba(255,255,255,.4)');
-  pass(i => i && i % 4 === 0, 1.25, 'rgba(255,255,255,.7)');
-  pass(i => i === 0, 2, 'rgba(255,255,255,.9)');
+  pass(() => true, 1.5, 'rgba(0,0,0,.1)'); // 淡襯底，亮背景也看得到
+  pass(i => i, 0.75, 'rgba(255,255,255,.35)');
+  pass(i => i === 0, 1, 'rgba(255,255,255,.55)');
 }
 $('gridBtn').onclick = () => { saved.grid = !saved.grid; save(); drawGrid(); };
 addEventListener('resize', drawGrid);
