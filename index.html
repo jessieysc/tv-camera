@@ -29,6 +29,9 @@ video{touch-action:none}
 #needle{position:absolute;left:12px;right:12px;top:12.5px;height:3px;border-radius:2px;background:#ffb020}
 #level.ok #needle{background:#3ddc68}
 #level.ok{color:#7df09a}
+#hand{position:fixed;left:-22px;top:-22px;width:44px;height:44px;border-radius:50%;pointer-events:none;background:conic-gradient(#4cc9ff calc(var(--p,1)*360deg),#fff5 0);-webkit-mask:radial-gradient(circle,#000 5px,#0000 6px 16px,#000 17px);mask:radial-gradient(circle,#000 5px,#0000 6px 16px,#000 17px)}
+#hand.held{background:#3ddc68;-webkit-mask:none;mask:none;opacity:.75;scale:.6}
+#hand.miss{background:#ffb020}
 #note{position:fixed;top:max(16px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;padding:10px 16px;text-align:center;background:#000c;border-radius:10px;pointer-events:none}
 #info{align-self:center;font-size:14px;font-variant-numeric:tabular-nums}
 #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;background:#111}
@@ -45,6 +48,7 @@ video{touch-action:none}
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
 <canvas id="grid" hidden></canvas>
 <canvas id="overlay"></canvas>
+<div id="hand" hidden></div>
 <div id="level" hidden><div id="dial"><div id="needle"></div></div><span id="levelText"></span></div>
 <div id="note" role="status" hidden></div>
 <div id="turn" hidden>把手機轉成橫向，並關閉控制中心的「直向鎖定」</div>
@@ -59,6 +63,7 @@ video{touch-action:none}
   <button id="fit" aria-pressed="false">完整畫面</button>
   <button id="gridBtn" aria-pressed="false">輔助線</button>
   <button id="resetLines" hidden>線條歸位</button>
+  <button id="handBtn" aria-pressed="false">手勢</button>
   <button id="levelBtn" aria-pressed="false">水平儀</button>
   <button id="track" aria-pressed="false">追蹤槓鈴</button>
   <select id="size" aria-label="追蹤目標大小">
@@ -265,6 +270,55 @@ class Tracker {
   }
   update(px) { return this.mode === 'color' ? this.updateColor(px) : this.updateImage(px); }
 }
+// 由手部 21 個關節點判斷手勢。座標單位為螢幕像素，t 為毫秒。
+// 狀態：idle（待命）→ arming（張開手掌計時）→ active（可捏住移動）
+class HandGesture {
+  constructor() { this.reset(); }
+  reset() { this.state = 'idle'; this.since = 0; this.seen = 0; this.pinched = false; this.count = 0; this.p = null; this.progress = 0; }
+  static read(k) {
+    const d = (a, b) => Math.hypot(k[a].x - k[b].x, k[a].y - k[b].y);
+    const size = Math.max(d(0, 9), d(5, 17) * 1.2) || 1, gap = d(4, 8) / size;
+    const open = [[8, 6], [12, 10], [16, 14], [20, 18]].every(([tip, pip]) => d(tip, 0) > d(pip, 0) * 1.15) && gap > 0.34;
+    // 握拳時食指會收進掌心，不算捏住
+    const reach = d(8, 0) > d(5, 0) * 1.08;
+    return { size, gap, open, reach, x: (k[4].x + k[8].x) / 2, y: (k[4].y + k[8].y) / 2 };
+  }
+  // 回傳 null、'start'、'grab'、'move'、'drop' 或 'end'
+  update(k, t) {
+    const h = k && HandGesture.read(k);
+    if (this.state !== 'active') {
+      if (!h || !h.open) {
+        // 容許短暫漏抓
+        if (this.state === 'arming' && t - this.seen > 350) { this.state = 'idle'; this.progress = 0; this.p = null; }
+        return null;
+      }
+      this.seen = t; this.p = { x: h.x, y: h.y }; this.size = h.size;
+      if (this.state === 'idle') { this.state = 'arming'; this.since = t; }
+      this.progress = Math.min(1, (t - this.since) / 1000);
+      if (this.progress < 1) return null;
+      this.state = 'active'; this.pinched = false; this.count = 0; this.useful = t;
+      return 'start';
+    }
+    if (!h) {
+      if (this.pinched && t - this.seen > 500) { this.pinched = false; this.useful = t; return 'drop'; }
+      if (t - this.useful > 5000) { this.reset(); return 'end'; }
+      return null;
+    }
+    this.seen = t; this.size = h.size;
+    const want = this.pinched ? h.gap < 0.4 && h.reach : h.gap < 0.24 && h.reach;
+    if (want || h.open) this.useful = t;
+    // 移動時跟得快，靜止時濾掉抖動；手指正在張開時不移動，避免放開時線跑掉
+    if (!this.pinched || h.gap < 0.3) {
+      const dist = Math.hypot(h.x - this.p.x, h.y - this.p.y), a = Math.min(0.85, 0.25 + dist / (h.size * 0.8));
+      this.p = { x: this.p.x + a * (h.x - this.p.x), y: this.p.y + a * (h.y - this.p.y) };
+    }
+    if (want !== this.pinched) {
+      if (++this.count >= 2) { this.pinched = want; this.count = 0; return want ? 'grab' : 'drop'; }
+    } else this.count = 0;
+    if (t - this.useful > 5000) { const held = this.pinched; this.reset(); return held ? 'drop' : 'end'; }
+    return this.pinched ? 'move' : null;
+  }
+}
 </script>
 <script>
 {
@@ -304,8 +358,8 @@ function drawGrid() {
   line('v', 2, 'rgba(255,59,48,.9)');
 }
 // 手指附近最近的一條線
-function nearLine(axis, pos, size) {
-  let best = -1, bd = 26;
+function nearLine(axis, pos, size, reach = 26) {
+  let best = -1, bd = reach;
   lines[axis].forEach((f, i) => { const d = Math.abs(f * size - pos); if (d < bd) { bd = d; best = i; } });
   return best;
 }
@@ -340,6 +394,123 @@ for (const type of ['pointerup', 'pointercancel']) video.addEventListener(type, 
 $('gridBtn').onclick = () => { saved.grid = !saved.grid; save(); drawGrid(); };
 $('resetLines').onclick = () => { Object.assign(lines, structuredClone(HOME)); saved.lines = lines; save(); drawGrid(); };
 addEventListener('resize', drawGrid);
+
+// ---- 手勢移動輔助線 ----
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const gesture = new HandGesture(), crop = document.createElement('canvas'), cctx = crop.getContext('2d');
+crop.width = crop.height = 384;
+let handOn = false, handModel = null, handLoading = null, handTimer, roi = null, roiMiss = 0, tile = 0;
+
+async function loadHands() {
+  const { FilesetResolver, HandLandmarker } = await import(MP + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+  const make = delegate => HandLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'IMAGE', numHands: 2,
+    minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5
+  });
+  const test = m => { m.detect(crop); return m; };
+  try { return test(await make('GPU')); } catch { return test(await make('CPU')); }
+}
+function handButton() {
+  $('handBtn').setAttribute('aria-pressed', handOn);
+  $('handBtn').textContent = handOn && !handModel ? '手勢載入中…' : '手勢';
+}
+function hideHand() { $('hand').hidden = true; }
+function endHandDrag() {
+  if (drag?.id !== 'hand') return;
+  const moved = drag.axis; drag = null;
+  if (moved) { saved.lines = lines; save(); }
+  drawGrid();
+}
+function stopHands() { handOn = false; clearTimeout(handTimer); endHandDrag(); gesture.reset(); roi = null; hideHand(); handButton(); }
+async function startHands() {
+  handOn = true; handButton();
+  try {
+    handLoading = handLoading || loadHands();
+    handModel = await handLoading;
+  } catch {
+    handLoading = null; saved.hand = false; save(); stopHands();
+    flash('手勢辨識載入失敗，請確認網路後再試一次'); return;
+  }
+  handButton();
+  if (!handOn) return;
+  if (!saved.grid) { saved.grid = true; save(); drawGrid(); }
+  if (running) flash('張開手掌對著鏡頭停 1 秒，開始移動線');
+  clearTimeout(handTimer); handLoop();
+}
+// 找手時輪流看整體和局部放大的畫面；找到後只看手附近
+function nextCrop(vw, vh) {
+  if (roi) return roi;
+  const s = Math.min(vw, vh), small = s * 0.55, i = tile++ % 9;
+  if (i === 0) return { x: (vw - s) / 2, y: (vh - s) / 2, s };
+  const cols = vw >= vh ? 4 : 2, rows = 8 / cols, c = (i - 1) % cols, r = Math.floor((i - 1) / cols);
+  return { x: (vw - small) * c / (cols - 1), y: (vh - small) * r / (rows - 1), s: small };
+}
+function detectHand() {
+  const vw = video.videoWidth, vh = video.videoHeight, q = nextCrop(vw, vh);
+  cctx.fillStyle = '#000'; cctx.fillRect(0, 0, 384, 384);
+  cctx.drawImage(video, q.x, q.y, q.s, q.s, 0, 0, 384, 384);
+  // 待命時只找張開的手掌；啟動後跟著離上次位置最近的那隻手
+  const all = handModel.detect(crop).landmarks, mid = p => Math.hypot(p[9].x - 0.5, p[9].y - 0.5);
+  const k = gesture.state === 'idle' ? all.find(p => HandGesture.read(p).open) : all.sort((a, b) => mid(a) - mid(b))[0];
+  if (!k) { if (roi && ++roiMiss > 6) roi = null; return null; }
+  const pts = k.map(p => ({ x: q.x + p.x * q.s, y: q.y + p.y * q.s }));
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const palm = Math.hypot(pts[0].x - pts[9].x, pts[0].y - pts[9].y);
+  const s = Math.min(Math.max((x1 - x0) * 2.4, (y1 - y0) * 2.4, palm * 5, 60), Math.min(vw, vh));
+  roi = { x: (x0 + x1 - s) / 2, y: (y0 + y1 - s) / 2, s }; roiMiss = 0;
+  const a = layout();
+  return pts.map(p => { const x = a.l + p.x / vw * a.w; return { x: saved.mirror ? a.W - x : x, y: a.t + p.y / vh * a.h }; });
+}
+function applyGesture(what) {
+  const p = gesture.p;
+  if (what === 'start') flash('手勢已啟動：靠近線，捏住拇指和食指移動');
+  if (what === 'grab' && !drag) {
+    const reach = Math.max(44, Math.min(90, gesture.size));
+    const v = nearLine('v', p.x, innerWidth, reach), h = nearLine('h', p.y, innerHeight, reach);
+    if (v >= 0 || h >= 0) drag = { id: 'hand', x: p.x, y: p.y, v, h, axis: null, i: -1 };
+  }
+  if (what === 'move' && drag?.id === 'hand') {
+    const dx = p.x - drag.x, dy = p.y - drag.y;
+    if (!drag.axis) {
+      if (Math.hypot(dx, dy) < 14) return;
+      const axis = drag.v < 0 ? 'h' : drag.h < 0 ? 'v' : Math.abs(dx) > Math.abs(dy) ? 'v' : 'h';
+      drag.axis = axis; drag.i = drag[axis]; drag.from = lines[axis][drag.i];
+      drag.x = p.x; drag.y = p.y;
+    }
+    const m = drag.axis === 'v' ? (p.x - drag.x) / innerWidth : (p.y - drag.y) / innerHeight;
+    lines[drag.axis][drag.i] = Math.max(0.02, Math.min(0.98, drag.from + m));
+    drawGrid();
+  }
+  if (what === 'drop' || what === 'end') endHandDrag();
+}
+function showHand() {
+  const el = $('hand'), on = gesture.state !== 'idle' && gesture.p;
+  el.hidden = !on;
+  if (!on) return;
+  el.style.translate = `${gesture.p.x}px ${gesture.p.y}px`;
+  el.className = gesture.state === 'active' ? (gesture.pinched ? (drag?.id === 'hand' ? 'held' : 'miss') : 'ready') : '';
+  el.style.setProperty('--p', gesture.state === 'arming' ? gesture.progress : 1);
+}
+function handLoop() {
+  if (!handOn || !handModel) return;
+  const t0 = performance.now();
+  // 追蹤槓鈴或點選目標時暫停，避免誤觸並保留效能
+  if (tracker || armed || !running || document.hidden || !video.videoWidth) {
+    if (gesture.state !== 'idle') { endHandDrag(); gesture.reset(); }
+    roi = null; hideHand(); handTimer = setTimeout(handLoop, 300); return;
+  }
+  try { applyGesture(gesture.update(detectHand(), performance.now())); showHand(); }
+  catch { saved.hand = false; save(); stopHands(); flash('手勢辨識發生錯誤，已關閉'); return; }
+  const every = gesture.state === 'idle' && !roi ? 120 : 40, used = performance.now() - t0;
+  handTimer = setTimeout(handLoop, Math.max(12, every - used));
+}
+$('handBtn').onclick = () => {
+  saved.hand = !handOn; save();
+  if (handOn) stopHands(); else startHands();
+};
 
 // ---- 水平儀：用重力方向計算，直放橫放都適用 ----
 let levelOn = false, grav = null, levelTimer;
@@ -546,7 +717,7 @@ async function openCamera() {
     $('error').textContent = message(e);
   }
 }
-$('go').onclick = () => { if (saved.level && !levelOn) startLevel(); openCamera(); };
+$('go').onclick = () => { if (saved.level && !levelOn) startLevel(); openCamera(); if (saved.hand && !handOn) startHands(); };
 $('lens').onchange = e => { saved.lens = e.target.value; save(); openCamera(); };
 $('mode').onchange = e => { saved.mode = e.target.value; save(); openCamera(); };
 for (const k of ['mirror', 'fit']) $(k).onclick = () => { saved[k] = !saved[k]; save(); applyView(); draw(); };
